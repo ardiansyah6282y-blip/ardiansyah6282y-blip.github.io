@@ -356,23 +356,28 @@ async def render_animasi(job):
         if expr not in overlays:
             overlays[expr] = comic_overlay(expr, w, h, WORK / f"fx-{expr}.png")
         seg = WORK / f"seg-{i:04d}.mp4"
-        # gerakan: pose A/B bergantian tiap ketukan + bobbing + zoom punch
-        beat = 0.36
-        nbeats = max(2, int(dur / beat))
-        parts, labels = [], []
-        for b in range(nbeats):
-            src = 0 if b % 2 == 0 else 1
-            bd = dur / nbeats
-            zoom = 1.10 + (0.05 if b % 4 == 0 else 0.0)
-            parts.append(
-                f"[{src}:v]trim=0:{bd:.3f},setpts=PTS-STARTPTS,"
-                f"scale={int(w*zoom)}:{int(h*zoom)},"
-                f"crop={w}:{h}:x='(iw-ow)/2+sin((t+{b})*2.2)*{int(w*0.012)}':"
-                f"y='(ih-oh)/2+sin((t+{b})*2.6)*{int(h*0.008)}',fps=24,format=yuv420p[v{b}]")
-            labels.append(f"[v{b}]")
-        fc = ";".join(parts) + ";" + "".join(labels) + f"concat=n={nbeats}:v=1:a=0[base];"
-        fc += (f"[base][2:v]overlay=x='sin(t*3)*{int(w*0.006)}':y='cos(t*2.4)*{int(h*0.004)}'[v];"
-               f"[3:a]loudnorm=I=-16:TP=-1.5:LRA=11,acompressor=threshold=-18dB:ratio=3:attack=5:release=120,apad[a]")
+        # gerakan HALUS v5: morph kontinu pose A<->B lewat crossfade alpha
+        # (fade in/out bergantian 0,3 dtk, siklus 0,84 dtk) + kamera pan/bobbing
+        # kontinu 30fps. Bukan potong keras, bukan blend per-piksel yang lambat.
+        fades = []
+        t0 = 0.12
+        while t0 < dur:
+            fades.append(f"fade=t=in:st={t0:.2f}:d=0.30:alpha=1")
+            if t0 + 0.42 < dur:
+                fades.append(f"fade=t=out:st={t0 + 0.42:.2f}:d=0.30:alpha=1")
+            t0 += 0.84
+        fade_chain = ",".join(fades) if fades else "null"
+        fc = (
+            f"[0:v]scale={int(w*1.14)}:{int(h*1.14)},"
+            f"crop={w}:{h}:x='(iw-ow)/2+sin(t*1.9+{i})*{int(w*0.014)}':"
+            f"y='(ih-oh)/2+sin(t*2.3+{i}*1.7)*{int(h*0.009)}',fps=30,format=yuv420p[pa];"
+            f"[1:v]scale={int(w*1.17)}:{int(h*1.17)},"
+            f"crop={w}:{h}:x='(iw-ow)/2+sin(t*1.9+{i}+0.6)*{int(w*0.014)}':"
+            f"y='(ih-oh)/2+sin(t*2.3+{i}*1.7+0.6)*{int(h*0.009)}',fps=30,format=rgba,{fade_chain}[pb];"
+            f"[pa][pb]overlay=0:0:shortest=1[base];"
+            f"[2:v]format=rgba,fade=t=in:st=0:d=0.35:alpha=1[fx];"
+            f"[base][fx]overlay=x='sin(t*3)*{int(w*0.006)}':y='cos(t*2.4)*{int(h*0.004)}':shortest=1[v];"
+            f"[3:a]loudnorm=I=-16:TP=-1.5:LRA=11,acompressor=threshold=-18dB:ratio=3:attack=5:release=120,apad[a]")
         run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", str(bg), "-loop", "1", "-i", str(bg_b),
              "-loop", "1", "-i", str(overlays[expr]), "-i", str(aud),
              "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{dur:.2f}",
