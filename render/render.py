@@ -76,7 +76,7 @@ async def tts_one(text, voice, out, expr="ngobrol"):
     raise RuntimeError(f"TTS gagal semua suara neural: {last}")
 
 STYLES = {
-    "aset-3d": "aset 3D GLB asli chalidade",
+    "aset-3d": "aset 3D GLB asli",
     "animasi-3d": "Pixar 3D animation movie still, stylized cartoon characters with big expressive eyes and smooth rounded faces, subsurface scattering, octane render, vibrant colors, warm cinematic light",
     "dhot-design": "Indonesian 2D cartoon animation still, flat vector style with thick black outlines, big-headed characters, exaggerated funny facial expressions, simple colorful Indonesian village and school background, comedic slapstick humor, bright flat colors, clean simple shapes",
     "animasi-2.5d": "2.5D anime animation still, layered parallax depth, painterly detailed background, cute anime characters with expressive eyes in the foreground, soft cinematic light, vibrant colors",
@@ -371,7 +371,7 @@ def render_rig_segment(bg_path, aud, seg, w, h, dur, expr, cast, speaker, fx_pat
     if proc.returncode!=0: raise RuntimeError("render rig gagal")
 
 def pick_aset3d(hay, explicit=None):
-    """Pilih aset dari katalog chalidade (511 aset). Kredit wajib tampil."""
+    """Pilih aset dari katalog 3D (511 aset)."""
     import urllib.request as _u
     try:
         katalog = json.loads(_u.urlopen(
@@ -424,7 +424,7 @@ def pick_aset3d(hay, explicit=None):
     return [a["id"] for a in chosen]
 
 def render_aset3d_segment(seg_path, aud, w, h, dur, expr, assets, night, t0):
-    """Frame three.js headless -> ffmpeg + audio neural + watermark Nai AI (kredit chalidade di kartu tamat/deskripsi)."""
+    """Frame three.js headless -> ffmpeg + audio neural + watermark Nai AI saja."""
     import shutil
     fps = 15
     outdir = WORK / ("aset3d-frames-" + seg_path.stem)
@@ -625,9 +625,6 @@ async def render_animasi(job):
         per = max(8, int((b - a) * 100 / len(words)))
         kara = " ".join("{\\k%d}%s" % (per, ass_escape(word)) for word in words)
         lines.append(f"Dialogue: 0,{fmt_ass(a)},{fmt_ass(b)},Sub,{kara}")
-    if style in ("aset-3d", "animasi-3d") and subs:
-        _end = subs[-1][1]
-        lines.append(f"Dialogue: 1,{fmt_ass(max(0, _end - 2.5))},{fmt_ass(_end)},Sub,{{\\an8}}Aset 3D oleh chalidade github.com/chalidade/character-3d")
     ass.write_text("\n".join(lines), encoding="utf-8")
     total = probe_dur(joined)
     music = make_music_loop(WORK / "musik.wav")

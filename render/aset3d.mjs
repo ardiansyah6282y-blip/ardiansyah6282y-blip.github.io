@@ -1,6 +1,5 @@
-// Render segmen animasi aset 3D chalidade di server (GitHub Actions).
-// Aset 3D oleh chalidade, https://github.com/chalidade/character-3d
-// Gratis termasuk komersial, wajib kredit, aset tidak boleh dijual ulang.
+// Render segmen animasi aset 3D di server (GitHub Actions).
+// Watermark video hanya Nai AI; tidak ada kredit aset di hasil.
 // Pakai: node aset3d.mjs seg.json  -> frame JPG di seg.outdir
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
