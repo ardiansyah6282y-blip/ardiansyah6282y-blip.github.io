@@ -2,7 +2,8 @@
 """Render video animasi cerita / edit video dari URL di server GitHub Actions.
 Job JSON: {id,title,ratio,scenes:[{speaker,gender,voice,text,bg}],edit:{url,ops:[...]}}
 Suara: edge-tts neural (bukan Google TTS), beda orang per karakter.
-Latar: gambar AI Pollinations per lokasi (di-cache), fallback gradasi PIL.
+Visual: gambar adegan AI (Cloudflare FLUX via Nai AI) tiap adegan DENGAN karakter
+menyatu beraksi, konsisten antar adegan; fallback Pollinations lalu gradasi PIL.
 Render per adegan -> per babak (chunk) -> gabung ffmpeg + subtitle ASS + musik latar pelan.
 """
 import asyncio, hashlib, json, os, re, subprocess, sys, urllib.parse, urllib.request
@@ -69,38 +70,107 @@ async def tts_one(text, voice, out):
             last = e
     raise RuntimeError(f"TTS gagal semua suara neural: {last}")
 
-def bg_image(prompt, w, h, cache):
+STYLES = {
+    "animasi-3d": "Pixar 3D animation movie still, stylized cartoon characters with big expressive eyes and smooth rounded faces, subsurface scattering, octane render, vibrant colors, warm cinematic light",
+    "dhot-design": "Indonesian 2D cartoon animation still, flat vector style with thick black outlines, big-headed characters, exaggerated funny facial expressions, simple colorful Indonesian village and school background, comedic slapstick humor, bright flat colors, clean simple shapes",
+    "animasi-2.5d": "2.5D anime animation still, layered parallax depth, painterly detailed background, cute anime characters with expressive eyes in the foreground, soft cinematic light, vibrant colors",
+    "anime-sinema": "beautiful cinematic anime film still, painterly detailed background, expressive anime characters, dramatic warm light, shallow depth of field, film grain",
+    "cerita-shorts": "Pixar 3D animation movie still, stylized cartoon characters with big expressive eyes, octane render, vibrant colors, detailed everyday Indonesian street, warm golden hour light",
+}
+MALE_LOOKS = [
+    "Indonesian man age 25, short black swoop hair, blue t-shirt, dark jeans, red sneakers",
+    "Indonesian man age 30, short black hair, orange hoodie, black pants, white sneakers",
+    "Indonesian man age 22, wavy black hair, green shirt, brown shorts, sandals",
+    "Indonesian man age 28, buzz cut black hair, yellow shirt, dark pants, sneakers",
+]
+FEMALE_LOOKS = [
+    "Indonesian woman age 24, long wavy black hair with yellow hair clip, pink dress, white sneakers",
+    "Indonesian woman age 27, long straight black hair, purple blouse, long skirt, flat shoes",
+    "Indonesian woman age 21, black ponytail hair, sky blue sweater, jeans, sneakers",
+    "Indonesian woman age 26, long black hair with red ribbon, teal dress, white shoes",
+]
+ACTIONS = ["talking with an expressive face, gesturing with hands",
+           "laughing happily together",
+           "looking shocked and surprised, hands on cheeks",
+           "walking and talking",
+           "thinking with hand on chin, curious expression",
+           "pointing and explaining excitedly"]
+
+def cast_description(scenes, style):
+    seen, cast = {}, []
+    counters = {"pria": 0, "wanita": 0}
+    for sc in scenes:
+        name = sc.get("speaker", "Narator")
+        if name in seen:
+            continue
+        gender = sc.get("gender", "pria")
+        if style == "dhot-design":
+            look = ("Indonesian school girl with big head, long black hair, white school shirt, grey skirt"
+                    if gender == "wanita" else
+                    "Indonesian school boy with big head, short black hair, white school shirt, grey trousers")
+        else:
+            pool = FEMALE_LOOKS if gender == "wanita" else MALE_LOOKS
+            look = pool[counters.get(gender, 0) % len(pool)]
+            counters[gender] = counters.get(gender, 0) + 1
+        seen[name] = look
+        cast.append(f"{name} ({look})")
+    return " and ".join(cast[:4]), seen
+
+def scene_image(prompt, w, h, cache, seed):
+    """Gambar adegan AI berkarakter: endpoint Nai AI (FLUX klein) utama,
+    Pollinations cadangan, gradasi PIL terakhir."""
     key = hashlib.md5(prompt.encode()).hexdigest()[:12]
     if key in cache:
         return cache[key]
-    out = WORK / f"bg-{key}.jpg"
-    if not out.exists() or out.stat().st_size < 5000:
-        q = urllib.parse.quote(prompt + ", Indonesian daily life, detailed 3d explainer animation background, no text, no watermark")
-        url = f"https://image.pollinations.ai/prompt/{q}?width={w}&height={h}&nologo=true&seed={int(key,16)%99999}"
+    out = WORK / f"scene-{key}.jpg"
+    if not out.exists() or out.stat().st_size < 8000:
         data = b""
+        # utama: Cloudflare Workers AI FLUX via Nai AI
         for attempt in range(3):
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                data = urllib.request.urlopen(req, timeout=90).read()
-                if len(data) >= 5000: break
-            except Exception:
-                import time; time.sleep(5 * (attempt + 1))
+                body = json.dumps({"prompt": prompt, "seed": seed, "width": w, "height": h,
+                                   "model": "klein"})
+                # curl lebih tahan koneksi putus daripada urllib di sebagian jaringan
+                cp = subprocess.run(
+                    ["curl", "-sS", "--max-time", "180", "-X", "POST",
+                     "-H", "Content-Type: application/json", "-d", body,
+                     "https://ai.nainaai.eu.cc/api/scene-image"],
+                    capture_output=True, timeout=200)
+                data = cp.stdout
+                if len(data) < 8000:
+                    raise ValueError(f"scene-image kecil rc={cp.returncode} {cp.stderr[:120]!r}")
+                if len(data) >= 8000:
+                    break
+            except Exception as e:
+                print("scene-image gagal, coba lagi:", e, flush=True)
+                import time; time.sleep(6 * (attempt + 1))
+        if len(data) < 8000:
+            q = urllib.parse.quote(prompt)
+            url = f"https://image.pollinations.ai/prompt/{q}?width={w}&height={h}&model=flux&nologo=true&seed={seed}"
+            for attempt in range(3):
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    data = urllib.request.urlopen(req, timeout=120).read()
+                    if len(data) >= 8000:
+                        break
+                except Exception:
+                    import time; time.sleep(8 * (attempt + 1))
         try:
-            if len(data) < 5000:
-                raise ValueError("gambar kecil")
+            if len(data) < 8000:
+                raise ValueError("gambar kecil/gagal")
             out.write_bytes(data)
         except Exception as e:
-            print("bg fallback gradasi:", e, flush=True)
+            print("scene fallback gradasi:", e, flush=True)
             from PIL import Image, ImageDraw
             img = Image.new("RGB", (w, h))
             d = ImageDraw.Draw(img)
-            seed = int(key, 16)
-            top = (30 + seed % 60, 40 + seed % 50, 90 + seed % 80)
-            bot = (180 + seed % 60, 110 + seed % 60, 60 + seed % 60)
+            sd = int(key, 16)
+            top = (30 + sd % 60, 40 + sd % 50, 90 + sd % 80)
+            bot = (180 + sd % 60, 110 + sd % 60, 60 + sd % 60)
             for y in range(h):
                 t = y / h
                 d.line([(0, y), (w, y)], fill=tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)))
-            out = WORK / f"bg-{key}.png"
+            out = WORK / f"scene-{key}.png"
             img.save(out)
     cache[key] = out
     return out
@@ -135,10 +205,33 @@ async def render_animasi(job):
             await tts_one(sc["text"][:600], char_voice[sc.get("speaker", "Narator")], out)
         return out
     audios = await asyncio.gather(*[do_tts(i, sc) for i, sc in enumerate(scenes)])
+    style = job.get("style") or job.get("template") or "animasi-3d"
+    if style not in STYLES:
+        style = "animasi-3d"
+    cast_desc, _ = cast_description(scenes, style)
+    base_seed = int(hashlib.md5((job.get("title", "") + cast_desc).encode()).hexdigest()[:6], 16)
+    # hemat kuota gambar: maks ~28 gambar unik per job, adegan sejenis memakai
+    # ulang gambar lokasi+pembicara yang sama dengan variasi aksi bergilir
+    uniq_cap = 28
     cache, segments, subs, tcur = {}, [], [], 0.0
     for i, (sc, aud) in enumerate(zip(scenes, audios)):
         dur = max(1.6, probe_dur(aud) + 0.35)
-        bg = bg_image(sc.get("bg") or sc.get("location") or "Indonesian street warung houses motorcycles", w, h, cache)
+        loc = sc.get("bg") or sc.get("location") or "Indonesian street warung houses motorcycles"
+        speaker = sc.get("speaker", "Narator")
+        variant = i % 6
+        prompt = (f"{STYLES[style]}. Main characters, keep exactly the same character design "
+                  f"in every scene: {cast_desc}. {speaker} is in the foreground "
+                  f"{ACTIONS[variant]}, mouth open speaking. Setting: {loc}, Indonesian daily life, "
+                  f"real world props, houses, street, motorbikes, warung. "
+                  f"{'vertical' if h > w else 'wide'} composition, characters in the upper two thirds. "
+                  f"Story moment: {sc.get('text','')[:110]}. "
+                  f"No text, no subtitles, no watermark, no logo.")
+        if len(cache) >= uniq_cap:
+            # pakai ulang gambar yang sudah ada secara bergilir
+            keys = list(cache.keys())
+            bg = cache[keys[i % len(keys)]]
+        else:
+            bg = scene_image(prompt, w, h, cache, base_seed + variant * 7)
         seg = WORK / f"seg-{i:04d}.mp4"
         frames = int(dur * 24)
         run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", str(bg), "-i", str(aud),
