@@ -294,6 +294,81 @@ def hist_distance(a, b):
     except Exception:
         return 0.0
 
+
+# ===== Rig tulang cut-out v7 (gaya dhot-design) =====
+# Karakter bukan lagi gambar AI diam: latar AI kosong, karakter rig
+# berlapis digerakkan sendinya (kepala, mulut viseme, lengan, kaki)
+# mengikuti emosi + amplitudo suara asli. CPU murni, lihat rig.py.
+def audio_envelope(aud, fps=24):
+    import struct as _st
+    wav = WORK / (Path(aud).stem + "-env.wav")
+    subprocess.run(["ffmpeg","-y","-v","error","-i",str(aud),"-ac","1","-ar","16000",str(wav)],check=True)
+    raw = wav.read_bytes()
+    # lewati header WAV 44 byte
+    data = raw[44:]
+    n = len(data)//2
+    samples = _st.unpack("<%dh" % n, data[:n*2])
+    per = max(1, 16000//fps)
+    env=[]
+    for i in range(0, n, per):
+        chunk = samples[i:i+per]
+        rms = (sum(x*x for x in chunk)/max(1,len(chunk)))**0.5/32768
+        env.append(min(1.0, rms*4.2))
+    # haluskan
+    sm=[]
+    for i,v in enumerate(env):
+        lo=max(0,i-1); hi=min(len(env),i+2)
+        sm.append(sum(env[lo:hi])/(hi-lo))
+    return sm
+
+def render_rig_segment(bg_path, aud, seg, w, h, dur, expr, cast, speaker, fx_path):
+    """cast: [(name, gender, palette)]; speaker nama pembicara adegan ini."""
+    from PIL import Image
+    import rig as rigmod
+    fps=24
+    bg = Image.open(bg_path).convert("RGBA").resize((w,h))
+    fx = Image.open(fx_path).convert("RGBA").resize((w,h)) if fx_path else None
+    env = audio_envelope(aud, fps)
+    frames = int(dur*fps)
+    proc = subprocess.Popen(["ffmpeg","-y","-v","error","-f","rawvideo","-pix_fmt","rgb24",
+        "-s",f"{w}x{h}","-r",str(fps),"-i","-","-i",str(aud),
+        "-filter_complex","[1:a]loudnorm=I=-16:TP=-1.5:LRA=11,acompressor=threshold=-18dB:ratio=3:attack=5:release=120,apad[a]",
+        "-map","0:v","-map","[a]","-t",f"{dur:.2f}","-c:v","libx264","-preset","veryfast",
+        "-crf","23","-pix_fmt","yuv420p","-c:a","aac","-b:a","160k",str(seg)],
+        stdin=subprocess.PIPE)
+    # posisi: pembicara besar di kiri-tengah, pendengar di kanan
+    others=[c for c in cast if c[0]!=speaker]
+    spk=[c for c in cast if c[0]==speaker] or cast[:1]
+    for fi in range(frames):
+        t=fi/fps
+        frame=bg.copy()
+        amp=env[fi] if fi<len(env) else 0.0
+        def blink(off):
+            ph=(t+off)%3.4
+            return max(0.0,1.0-abs(ph-0.09)/0.09)
+        if others:
+            name,gender,pal=others[0]
+            lexpr="ketawa" if expr=="ketawa" else "ngobrol"
+            rigmod.draw_character(frame,int(w*0.72),int(h*0.90),int(h*0.52),gender,lexpr,
+                                  t=t,amp=0.0,phase=2.1,palette=pal,flip=-1,blink=blink(1.7))
+            name,gender,pal=spk[0]
+            rigmod.draw_character(frame,int(w*0.34),int(h*0.925),int(h*0.60),gender,expr,
+                                  t=t,amp=amp,phase=0.0,palette=pal,flip=1,blink=blink(0.0))
+        else:
+            name,gender,pal=spk[0]
+            rigmod.draw_character(frame,int(w*0.5),int(h*0.925),int(h*0.64),gender,expr,
+                                  t=t,amp=amp,phase=0.0,palette=pal,flip=1,blink=blink(0.0))
+        if fx is not None and t<1.8:
+            a=1.0 if t<1.35 else max(0.0,1-(t-1.35)/0.45)
+            if a>0:
+                fxl=fx.copy()
+                alpha=fxl.getchannel("A").point(lambda v:int(v*a))
+                fxl.putalpha(alpha)
+                frame.alpha_composite(fxl)
+        proc.stdin.write(frame.convert("RGB").tobytes())
+    proc.stdin.close(); proc.wait()
+    if proc.returncode!=0: raise RuntimeError("render rig gagal")
+
 async def render_animasi(job):
     ratio = job.get("ratio", "9:16")
     w, h = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (960, 960)}.get(ratio, (720, 1280))
@@ -320,6 +395,12 @@ async def render_animasi(job):
     if style not in STYLES:
         style = "animasi-3d"
     cast_desc, _ = cast_description(scenes, style)
+    rig_cast=[]; _seen=set(); _pal={"pria":0,"wanita":3}
+    for _sc in scenes:
+        _n=_sc.get("speaker","Narator"); _g=_sc.get("gender","pria")
+        if _n not in _seen and _n!="Narator":
+            _seen.add(_n); rig_cast.append((_n,_g,_pal.get(_g,0))); _pal[_g]=_pal.get(_g,0)+1
+    if not rig_cast: rig_cast=[("Narator","pria",0)]
     base_seed = int(hashlib.md5((job.get("title", "") + cast_desc).encode()).hexdigest()[:6], 16)
     uniq_cap = 20  # pasangan pose per adegan unik
     cache, segments, subs, tcur = {}, [], [], 0.0
@@ -330,16 +411,25 @@ async def render_animasi(job):
         loc = sc.get("bg") or sc.get("location") or "Indonesian street warung houses motorcycles"
         speaker = sc.get("speaker", "Narator")
         expr, expr_prompt = expr_of(sc["text"])
-        prompt = (f"{STYLES[style]}. Main characters, EXACTLY the same character design, same hair, "
-                  f"same face, same outfit colors in every scene, never change hairstyle: {cast_desc}. "
-                  f"{speaker} is in the foreground with {expr_prompt}, mouth open mid-speech, dynamic gesture. "
-                  f"Setting: {loc}, Indonesian daily life, real world props, houses, street, motorbikes, warung. "
-                  f"{'vertical' if h > w else 'wide'} composition, characters in the upper two thirds. "
-                  f"Story moment: {clean_subtitle(sc.get('text',''))[:110]}. "
-                  f"No text, no subtitles, no watermark, no logo.")
-        prompt_b = (prompt + " Same exact characters, same hair, same outfit, same background, but eyes "
-                    "blinking half closed, mouth closed in a smile, head tilted slightly, different hand "
-                    "gesture mid-motion, body leaning forward.")
+        if style=="dhot-design":
+            prompt = (f"{STYLES[style]}. EMPTY background scene with NO people, NO characters, "
+                      f"no humans, no animals: {loc}, Indonesian daily life, houses, street, "
+                      f"motorbikes, warung, trees, sky, ground in lower third. "
+                      f"{'vertical' if h > w else 'wide'} composition. "
+                      f"No text, no subtitles, no watermark, no logo.")
+        else:
+            prompt = (f"{STYLES[style]}. Main characters, EXACTLY the same character design, same hair, "
+                              f"same face, same outfit colors in every scene, never change hairstyle: {cast_desc}. "
+                              f"{speaker} is in the foreground with {expr_prompt}, mouth open mid-speech, dynamic gesture. "
+                              f"Setting: {loc}, Indonesian daily life, real world props, houses, street, motorbikes, warung. "
+                              f"{'vertical' if h > w else 'wide'} composition, characters in the upper two thirds. "
+                              f"Story moment: {clean_subtitle(sc.get('text',''))[:110]}. "
+                              f"No text, no subtitles, no watermark, no logo.")
+        # Pose B HANYA beda mata/mulut (pose, gesture, latar persis sama) supaya
+        # kedip + jeda dialog natural, tidak ada wajah/badan dobel.
+        prompt_b = (prompt + " IDENTICAL pose, identical hand gesture, identical body position, "
+                    "identical background and framing, only difference: eyes gently closed blinking "
+                    "and mouth closed in a soft smile.")
         if len(cache) >= uniq_cap * 2:
             keys = list(cache.keys())
             bg = cache[keys[(i * 2) % len(keys)]]; bg_b = cache[keys[(i * 2 + 1) % len(keys)]]
@@ -352,31 +442,61 @@ async def render_animasi(job):
                 cache.pop(hashlib.md5(prompt.encode()).hexdigest()[:12], None)
                 bg = scene_image(prompt + " Keep the exact same colors and character design as before.",
                                  w, h, cache, base_seed + 1)
-            bg_b = scene_image(prompt_b, w, h, cache, base_seed)
+            bg_b = bg if style=="dhot-design" else scene_image(prompt_b, w, h, cache, base_seed)
         if expr not in overlays:
             overlays[expr] = comic_overlay(expr, w, h, WORK / f"fx-{expr}.png")
         seg = WORK / f"seg-{i:04d}.mp4"
-        # gerakan HALUS v5: morph kontinu pose A<->B lewat crossfade alpha
-        # (fade in/out bergantian 0,3 dtk, siklus 0,84 dtk) + kamera pan/bobbing
-        # kontinu 30fps. Bukan potong keras, bukan blend per-piksel yang lambat.
+        if style=="dhot-design":
+            render_rig_segment(bg, aud, seg, w, h, dur, expr, rig_cast, speaker, overlays[expr])
+            segments.append(seg)
+            label = clean_subtitle(sc["text"])
+            if sc.get("speaker") and sc["speaker"] != "Narator":
+                label = f"{clean_subtitle(sc['speaker'])} {label}"
+            subs.append((tcur, tcur + dur, label)); tcur += dur
+            print(f"adegan rig {i+1}/{len(scenes)} {dur:.1f}s ekspresi {expr}", flush=True)
+            continue
+        # Gerakan NATURAL v6: satu pose utama, transformasi berlapis halus.
+        # - Napas: naik-turun lambat tidak beraturan (2 sinus beda frekuensi).
+        # - Anggukan mengikuti ritme bicara: burst kecil yang meluruh tiap
+        #   frasa, bukan getaran konstan. Miring kepala sangat kecil.
+        # - Kamera: pan/zoom jauh lebih pelan dari v5 (tidak robotik).
+        # - Pose B (mata/mulut tertutup, pose sama) hanya muncul sebagai
+        #   kedip singkat timing wajar + di jeda akhir dialog. Tidak ada
+        #   morph/crossfade terus-terusan, jadi tidak ada wajah dobel.
+        ph = i * 1.37
+        breath = f"(sin(t*1.45+{ph:.2f})*0.7+sin(t*0.83+{ph+1.1:.2f})*0.3)"
+        nod = f"(sin(t*6.3+{ph:.2f})*exp(-mod(t+{ph:.2f},1.9)*1.6))"
+        sway = f"(sin(t*0.62+{ph:.2f})*0.7+sin(t*1.13+{ph+2.0:.2f})*0.3)"
+        crop_x = f"(iw-ow)/2+{sway}*{w*0.006:.1f}"
+        crop_y = f"(ih-oh)/2+{breath}*{h*0.0035:.1f}+{nod}*{h*0.0028:.1f}"
+        rot = f"0.0045*sin(t*0.71+{ph:.2f})+0.0035*sin(t*2.05+{ph:.2f})*exp(-mod(t+{ph:.2f},1.9)*1.6)"
+        # kedip: interval tidak beraturan 2,6-4,4 dtk, durasi 0,14 dtk
         fades = []
-        t0 = 0.12
-        while t0 < dur:
-            fades.append(f"fade=t=in:st={t0:.2f}:d=0.30:alpha=1")
-            if t0 + 0.42 < dur:
-                fades.append(f"fade=t=out:st={t0 + 0.42:.2f}:d=0.30:alpha=1")
-            t0 += 0.84
+        bt = 1.1 + (i % 3) * 0.7
+        k = 0
+        while bt < dur - 0.75:
+            fades.append(f"fade=t=in:st={bt:.2f}:d=0.06:alpha=1")
+            fades.append(f"fade=t=out:st={bt + 0.08:.2f}:d=0.06:alpha=1")
+            bt += 2.6 + ((i * 7 + k * 3) % 5) * 0.45
+            k += 1
+        # jeda akhir dialog: pose istirahat masuk halus 0,3 dtk terakhir
+        if dur > 1.2:
+            fades.append(f"fade=t=in:st={dur - 0.55:.2f}:d=0.30:alpha=1")
         fade_chain = ",".join(fades) if fades else "null"
+        # efek komik hanya momen awal adegan, lalu hilang
+        fx_chain = "fade=t=in:st=0.05:d=0.20:alpha=1"
+        if dur > 1.8:
+            fx_chain += ",fade=t=out:st=1.35:d=0.45:alpha=1"
         fc = (
-            f"[0:v]scale={int(w*1.14)}:{int(h*1.14)},"
-            f"crop={w}:{h}:x='(iw-ow)/2+sin(t*1.9+{i})*{int(w*0.014)}':"
-            f"y='(ih-oh)/2+sin(t*2.3+{i}*1.7)*{int(h*0.009)}',fps=30,format=yuv420p[pa];"
-            f"[1:v]scale={int(w*1.17)}:{int(h*1.17)},"
-            f"crop={w}:{h}:x='(iw-ow)/2+sin(t*1.9+{i}+0.6)*{int(w*0.014)}':"
-            f"y='(ih-oh)/2+sin(t*2.3+{i}*1.7+0.6)*{int(h*0.009)}',fps=30,format=rgba,{fade_chain}[pb];"
+            f"[0:v]scale={int(w*1.12)}:{int(h*1.12)},"
+            f"crop={w}:{h}:x='{crop_x}':y='{crop_y}',"
+            f"rotate='{rot}':ow={w}:oh={h}:c=black@0,fps=30,format=yuv420p[pa];"
+            f"[1:v]scale={int(w*1.12)}:{int(h*1.12)},"
+            f"crop={w}:{h}:x='{crop_x}':y='{crop_y}',"
+            f"rotate='{rot}':ow={w}:oh={h}:c=black@0,fps=30,format=rgba,{fade_chain}[pb];"
             f"[pa][pb]overlay=0:0:shortest=1[base];"
-            f"[2:v]format=rgba,fade=t=in:st=0:d=0.35:alpha=1[fx];"
-            f"[base][fx]overlay=x='sin(t*3)*{int(w*0.006)}':y='cos(t*2.4)*{int(h*0.004)}':shortest=1[v];"
+            f"[2:v]format=rgba,{fx_chain}[fx];"
+            f"[base][fx]overlay=0:0:shortest=1[v];"
             f"[3:a]loudnorm=I=-16:TP=-1.5:LRA=11,acompressor=threshold=-18dB:ratio=3:attack=5:release=120,apad[a]")
         run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", str(bg), "-loop", "1", "-i", str(bg_b),
              "-loop", "1", "-i", str(overlays[expr]), "-i", str(aud),
