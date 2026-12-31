@@ -76,6 +76,7 @@ async def tts_one(text, voice, out, expr="ngobrol"):
     raise RuntimeError(f"TTS gagal semua suara neural: {last}")
 
 STYLES = {
+    "aset-3d": "aset 3D GLB asli chalidade",
     "animasi-3d": "Pixar 3D animation movie still, stylized cartoon characters with big expressive eyes and smooth rounded faces, subsurface scattering, octane render, vibrant colors, warm cinematic light",
     "dhot-design": "Indonesian 2D cartoon animation still, flat vector style with thick black outlines, big-headed characters, exaggerated funny facial expressions, simple colorful Indonesian village and school background, comedic slapstick humor, bright flat colors, clean simple shapes",
     "animasi-2.5d": "2.5D anime animation still, layered parallax depth, painterly detailed background, cute anime characters with expressive eyes in the foreground, soft cinematic light, vibrant colors",
@@ -369,6 +370,83 @@ def render_rig_segment(bg_path, aud, seg, w, h, dur, expr, cast, speaker, fx_pat
     proc.stdin.close(); proc.wait()
     if proc.returncode!=0: raise RuntimeError("render rig gagal")
 
+def pick_aset3d(hay, explicit=None):
+    """Pilih aset dari katalog chalidade (511 aset). Kredit wajib tampil."""
+    import urllib.request as _u
+    try:
+        katalog = json.loads(_u.urlopen(
+            "https://raw.githubusercontent.com/chalidade/character-3d/main/katalog.json", timeout=30).read())["aset"]
+    except Exception:
+        return ["pemuda", "warung-bu-tini", "motor-matic", "pohon-pisang"]
+    by_id = {a["id"]: a for a in katalog}
+    chosen, used, size = [], set(), 0
+    def add(a):
+        nonlocal size
+        if not a or a["id"] in used or len(chosen) >= 7:
+            return
+        if size + a.get("ukuran", 3000000) > 30000000 and len(chosen) >= 3:
+            return
+        used.add(a["id"]); size += a.get("ukuran", 3000000); chosen.append(a)
+    for i in (explicit or []):
+        add(by_id.get(str(i).lower()))
+    def find(words, jenis):
+        best, bs = None, 0
+        for a in katalog:
+            if a["id"] in used or (jenis and a["jenis"] != jenis):
+                continue
+            sc = sum(3 if w in a["id"] else 2 if w in a.get("nama", "").lower() else 0 for w in words)
+            if sc:
+                sc -= a.get("ukuran", 0) / 20000000
+            if sc > bs:
+                bs, best = sc, a
+        return best
+    rules = [(r"pocong", ["pocong"], "hantu"), (r"kuntilanak", ["kuntilanak"], "hantu"),
+             (r"hantu|horor|seram|mistis", ["pocong", "kuntilanak"], "hantu"),
+             (r"kucing", ["kucing"], "hewan"), (r"ayam", ["ayam"], "hewan"),
+             (r"becak", ["becak"], "kendaraan"), (r"motor", ["motor-matic", "motor"], "kendaraan"),
+             (r"mobil|angkot|truk|bus", ["mobil", "angkot"], "kendaraan"),
+             (r"warung|kios|lapak|jajan|makan|kopi|toko|pasar", ["warung"], "bangunan"),
+             (r"sekolah|kelas|guru|murid", ["sekolah"], "bangunan"),
+             (r"masjid|musholla", ["masjid", "musholla"], "bangunan"),
+             (r"rumah|kos|kampung|desa|gang", ["rumah"], "bangunan"),
+             (r"pohon|pisang|mangga|tumbuhan|kebun|sawah|hutan", ["pohon"], None),
+             (r"cewek|wanita|perempuan|ibu|gadis", ["wanita", "perempuan", "ibu", "gadis"], "karakter"),
+             (r"anak|bocah", ["anak"], "karakter")]
+    for pat, words, jenis in rules:
+        if re.search(pat, hay):
+            add(find(words, jenis))
+    if not any(a["jenis"] in ("karakter", "hantu") for a in chosen):
+        add(by_id.get("pemuda"))
+    if not any(a["jenis"] in ("bangunan", "lapak") for a in chosen):
+        add(find(["warung"], "bangunan"))
+    if len(chosen) < 4:
+        add(find(["pohon"], None))
+    return [a["id"] for a in chosen]
+
+def render_aset3d_segment(seg_path, aud, w, h, dur, expr, assets, night, t0):
+    """Frame three.js headless -> ffmpeg + audio neural + watermark Nai AI (kredit chalidade di kartu tamat/deskripsi)."""
+    import shutil
+    fps = 15
+    outdir = WORK / ("aset3d-frames-" + seg_path.stem)
+    if outdir.exists():
+        shutil.rmtree(outdir)
+    outdir.mkdir(parents=True)
+    segj = WORK / ("aset3d-" + seg_path.stem + ".json")
+    segj.write_text(json.dumps({"dur": dur, "w": w, "h": h, "fps": fps, "assets": assets,
+                                "expr": expr, "night": night, "t0": t0,
+                                "workdir": str((WORK / "aset3d").resolve()),
+                                "outdir": str(outdir.resolve())}))
+    script = Path(__file__).resolve().parent / "aset3d.mjs"
+    run(["node", str(script), str(segj.resolve())])
+    run(["ffmpeg", "-y", "-v", "error", "-framerate", str(fps), "-i", str(outdir / "f%05d.jpg"),
+         "-i", str(aud), "-vf",
+         "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+         "text='Nai AI':x=24:y=24:fontsize=28:fontcolor=white:"
+         "borderw=3:bordercolor=black@0.75,fps=30,format=yuv420p",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+         "-c:a", "aac", "-b:a", "160k", "-t", f"{dur:.2f}", "-shortest", str(seg_path)])
+    shutil.rmtree(outdir, ignore_errors=True)
+
 async def render_animasi(job):
     ratio = job.get("ratio", "9:16")
     w, h = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (960, 960)}.get(ratio, (720, 1280))
@@ -411,6 +489,19 @@ async def render_animasi(job):
         loc = sc.get("bg") or sc.get("location") or "Indonesian street warung houses motorcycles"
         speaker = sc.get("speaker", "Narator")
         expr, expr_prompt = expr_of(sc["text"])
+        if style=="aset-3d":
+            seg = WORK / f"seg-{i:04d}.mp4"
+            hay_all = (job.get("title","") + " " + " ".join(x.get("text","") + " " + x.get("bg","") for x in scenes)).lower()
+            assets = pick_aset3d(hay_all, job.get("assets"))
+            render_aset3d_segment(seg, aud, w, h, dur, expr, assets,
+                                  bool(re.search(r"malam|horor|hantu|seram", hay_all)), tcur)
+            segments.append(seg)
+            label = clean_subtitle(sc["text"])
+            if sc.get("speaker") and sc["speaker"] != "Narator":
+                label = f"{clean_subtitle(sc['speaker'])} {label}"
+            subs.append((tcur, tcur + dur, label)); tcur += dur
+            print(f"adegan aset-3d {i+1}/{len(scenes)} {dur:.1f}s aset {assets}", flush=True)
+            continue
         if style=="dhot-design":
             prompt = (f"{STYLES[style]}. EMPTY background scene with NO people, NO characters, "
                       f"no humans, no animals: {loc}, Indonesian daily life, houses, street, "
@@ -534,6 +625,9 @@ async def render_animasi(job):
         per = max(8, int((b - a) * 100 / len(words)))
         kara = " ".join("{\\k%d}%s" % (per, ass_escape(word)) for word in words)
         lines.append(f"Dialogue: 0,{fmt_ass(a)},{fmt_ass(b)},Sub,{kara}")
+    if style in ("aset-3d", "animasi-3d") and subs:
+        _end = subs[-1][1]
+        lines.append(f"Dialogue: 1,{fmt_ass(max(0, _end - 2.5))},{fmt_ass(_end)},Sub,{{\\an8}}Aset 3D oleh chalidade github.com/chalidade/character-3d")
     ass.write_text("\n".join(lines), encoding="utf-8")
     total = probe_dur(joined)
     music = make_music_loop(WORK / "musik.wav")
