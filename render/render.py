@@ -11,16 +11,16 @@ from pathlib import Path
 
 WORK = Path(os.environ.get("RENDER_WORK", "work"))
 VOICES = {
-    "pria": ["en-US-AndrewMultilingualNeural", "id-ID-ArdiNeural", "en-US-BrianMultilingualNeural",
-             "en-US-ChristopherNeural", "en-US-GuyNeural", "en-US-EricNeural", "en-GB-RyanNeural"],
-    "wanita": ["en-US-AvaMultilingualNeural", "en-US-EmmaMultilingualNeural", "fil-PH-BlessicaNeural",
-               "en-US-AriaNeural", "en-US-JennyNeural", "id-ID-GadisNeural", "en-GB-SoniaNeural"],
+    "pria": ["id-ID-ArdiNeural", "en-US-BrianMultilingualNeural", "en-US-ChristopherNeural", "en-US-AndrewMultilingualNeural",
+             "en-US-GuyNeural", "en-US-EricNeural", "en-GB-RyanNeural"],
+    "wanita": ["en-US-AvaMultilingualNeural", "en-US-EmmaMultilingualNeural",
+               "en-US-AriaNeural", "fil-PH-BlessicaNeural", "en-US-JennyNeural", "en-GB-SoniaNeural"],
 }
-VOICE_ALIAS = {"andrew": VOICES["pria"][0], "ardi": VOICES["pria"][1], "brian": VOICES["pria"][2],
-               "christopher": VOICES["pria"][3], "guy": VOICES["pria"][4], "eric": VOICES["pria"][5],
+VOICE_ALIAS = {"ardi": VOICES["pria"][0], "brian": VOICES["pria"][1], "christopher": VOICES["pria"][2],
+               "andrew": VOICES["pria"][3], "guy": VOICES["pria"][4], "eric": VOICES["pria"][5],
                "ryan": VOICES["pria"][6], "ava": VOICES["wanita"][0], "emma": VOICES["wanita"][1],
-               "blessica": VOICES["wanita"][2], "aria": VOICES["wanita"][3], "jenny": VOICES["wanita"][4],
-               "yasmin": VOICES["wanita"][5], "sonia": VOICES["wanita"][6], "narator": VOICES["pria"][0]}
+               "aria": VOICES["wanita"][2], "blessica": VOICES["wanita"][3], "jenny": VOICES["wanita"][4],
+               "sonia": VOICES["wanita"][5], "narator": VOICES["pria"][0]}
 
 def run(cmd, **kw):
     print("+", " ".join(str(c)[:120] for c in cmd), flush=True)
@@ -31,7 +31,7 @@ def probe_dur(path):
                                    "-of", "csv=p=0", str(path)])
     return float(out.strip() or 0)
 
-async def tts_one(text, voice, out):
+async def tts_one(text, voice, out, expr="ngobrol"):
     import edge_tts
     last = None
     # fallback: suara neural lain sesama gender, tidak pernah Google TTS
@@ -39,8 +39,12 @@ async def tts_one(text, voice, out):
     tries = [voice] + [v for v in VOICES[gender] if v != voice]
     for v in tries:
         try:
-            await edge_tts.Communicate(text, v, rate="+2%").save(str(out))
-            if out.exists() and out.stat().st_size > 1000:
+            pitch0, rate0 = VOICE_TUNE.get(v, ("+0Hz", "-3%"))
+            dp, dr = EMOTION_TUNE.get(expr, (0, 0))
+            pitch = "%+dHz" % (int(pitch0[:-2]) + dp)
+            rate = "%+d%%" % (int(rate0.rstrip("%")) + dr)
+            await edge_tts.Communicate(text, v, rate=rate, pitch=pitch).save(str(out))
+            if out.exists() and out.stat().st_size > 1000 and probe_dur(out) >= max(0.8, len(text.split()) * 0.22):
                 return v
         except Exception as e:
             last = e
@@ -65,7 +69,8 @@ async def tts_one(text, voice, out):
             data = await asyncio.to_thread(_get)
             if len(data) > 1000:
                 out.write_bytes(data)
-                return v
+                if probe_dur(out) >= max(0.8, len(text.split()) * 0.22):
+                    return v
         except Exception as e:
             last = e
     raise RuntimeError(f"TTS gagal semua suara neural: {last}")
@@ -182,11 +187,117 @@ def fmt_ass(t):
     h, t = divmod(t, 3600); m, s = divmod(t, 60)
     return f"{int(h)}:{int(m):02d}:{s:05.2f}"
 
+def clean_subtitle(text):
+    """Subtitle rapi: tanpa titik koma dan tanda baca lain."""
+    t = re.sub(r"[.,!?;:\"'()\[\]{}<>|\\/@#$%^&*_+=~`–—-]", " ", str(text))
+    return re.sub(r"\s+", " ", t).strip()
+
+def expr_of(text):
+    q = str(text).lower()
+    if re.search(r"jangan panik|tenang|pelan pelan|santai", q):
+        return "ketawa", "calm reassuring smile, relaxed happy expression, gentle hand gesture"
+    if re.search(r"kaget|wah|loh|kok bisa|ternyata|astaga|masa", q) or "?" in q:
+        return "kaget", "shocked surprised expression, huge wide eyes, mouth open in an O shape, hands on cheeks"
+    if re.search(r"haha|ketawa|tawa|lucu|senang|bahagia|asyik|seru|mantap|berhasil|yeay", q):
+        return "ketawa", "laughing happily, eyes squeezed shut with joy, big open smile, hands on belly"
+    if re.search(r"aduh|panik|gawat|belum|telat|takut|bahaya|awas", q):
+        return "panik", "panicked worried expression, sweat drops, wide eyes, mouth open in panic, hands on head"
+    if re.search(r"mikir|pikir|hmm|kira|kenapa|bagaimana|gimana", q):
+        return "mikir", "thinking hard, hand on chin, one eyebrow raised, looking up curiously"
+    if re.search(r"sedih|menangis|nangis|kecewa|sakit|capek|lelah", q):
+        return "sedih", "sad tired expression, droopy eyes, small frown, shoulders slumped"
+    if re.search(r"marah|kesal|jangan|berhenti|diam", q):
+        return "marah", "angry annoyed expression, furrowed brows, puffed cheeks, pointing finger"
+    return "ngobrol", "talking cheerfully, expressive face, gesturing with one hand"
+
+# nada/tempo per suara + emosi: suara lebih enak, tidak datar
+VOICE_TUNE = {
+    "id-ID-ArdiNeural": ("-4Hz", "-3%"), "en-US-BrianMultilingualNeural": ("-4Hz", "-3%"),
+    "en-US-ChristopherNeural": ("-2Hz", "-3%"), "en-US-AndrewMultilingualNeural": ("-6Hz", "-3%"),
+    "en-US-AvaMultilingualNeural": ("+2Hz", "-4%"), "en-US-EmmaMultilingualNeural": ("+2Hz", "-4%"),
+    "en-US-AriaNeural": ("+0Hz", "-4%"), "fil-PH-BlessicaNeural": ("+0Hz", "-4%"),
+}
+EMOTION_TUNE = {"panik": (6, 7), "ketawa": (4, 3), "kaget": (5, 4), "mikir": (0, -6),
+                "sedih": (-5, -8), "marah": (2, 4), "ngobrol": (0, 0)}
+
+def comic_overlay(expr, w, h, out):
+    """Efek komik transparan gaya Dhot: garis gerak, keringat, tanda seru."""
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    try:
+        font_big = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", int(w * 0.16))
+        font_mid = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", int(w * 0.07))
+    except Exception:
+        font_big = font_mid = ImageFont.load_default()
+    if expr in ("panik", "kaget", "marah"):
+        import math
+        cx, cy = w / 2, h * 0.40
+        for i in range(18):
+            ang = i / 18 * math.pi * 2
+            r1 = w * 0.54
+            d.line([(cx + math.cos(ang) * r1, cy + math.sin(ang) * r1 * 1.3),
+                    (cx + math.cos(ang) * (r1 + w * 0.10), cy + math.sin(ang) * (r1 + w * 0.10) * 1.3)],
+                   fill=(255, 255, 255, 190), width=max(3, w // 180))
+    if expr == "panik":
+        for i in range(6):
+            x0, y0 = w * (0.24 + i * 0.10), h * (0.16 + (i % 3) * 0.035)
+            d.ellipse([x0, y0, x0 + w * 0.028, y0 + w * 0.045], fill=(125, 211, 252, 235))
+    if expr in ("kaget", "panik"):
+        d.text((w * 0.84, h * 0.17), "!", font=font_big, fill=(250, 204, 21, 255),
+               stroke_width=max(3, w // 120), stroke_fill=(10, 8, 16, 255), anchor="mm")
+    elif expr == "ketawa":
+        for i in range(3):
+            d.text((w * (0.70 + i * 0.10), h * (0.20 - i * 0.02)), "ha", font=font_mid,
+                   fill=(253, 224, 71, 255), stroke_width=3, stroke_fill=(10, 8, 16, 255), anchor="mm")
+    elif expr == "mikir":
+        d.text((w * 0.84, h * 0.17), "?", font=font_big, fill=(125, 211, 252, 255),
+               stroke_width=max(3, w // 120), stroke_fill=(10, 8, 16, 255), anchor="mm")
+    img.save(out)
+    return out
+
+def make_music_loop(out, seconds=16):
+    """Musik latar lembut hasil sintesis: arpeggio akor C-Am-F-G, bukan dengung sine."""
+    import math, struct, wave
+    sr = 22050
+    chords = [[261.63, 329.63, 392.00], [220.00, 261.63, 329.63],
+              [174.61, 220.00, 261.63], [196.00, 246.94, 293.66]]
+    frames = []
+    total = int(sr * seconds)
+    for n in range(total):
+        t = n / sr
+        chord = chords[int(t // 4) % 4]
+        step = int((t % 4) / 0.5)
+        freq = chord[step % 3] * (2 if step >= 6 else 1)
+        lt = t % 0.5
+        env = math.exp(-lt * 5) * 0.5 + 0.12
+        v = (math.sin(2 * math.pi * freq * t) * 0.55
+             + math.sin(2 * math.pi * freq * 2 * t) * 0.16
+             + math.sin(2 * math.pi * chord[0] / 2 * t) * 0.30) * env
+        fade = min(1.0, t / 0.4, (seconds - t) / 0.4)
+        frames.append(struct.pack("<h", int(max(-1, min(1, v * 0.5 * fade)) * 32767)))
+    with wave.open(str(out), "wb") as wf:
+        wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr)
+        wf.writeframes(b"".join(frames))
+    return out
+
+def hist_distance(a, b):
+    try:
+        from PIL import Image
+        def hist(p):
+            im = Image.open(p).convert("RGB").resize((64, 64))
+            hst = im.histogram()
+            tot = sum(hst) or 1
+            return [x / tot for x in hst]
+        ha, hb = hist(a), hist(b)
+        return sum(abs(x - y) for x, y in zip(ha, hb)) / 2
+    except Exception:
+        return 0.0
+
 async def render_animasi(job):
     ratio = job.get("ratio", "9:16")
     w, h = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (960, 960)}.get(ratio, (720, 1280))
     scenes = job["scenes"][:600]
-    # suara beda per karakter
     char_voice, counters = {}, {"pria": 0, "wanita": 0}
     for sc in scenes:
         name = sc.get("speaker", "Narator"); gender = sc.get("gender", "pria")
@@ -197,12 +308,12 @@ async def render_animasi(job):
             else:
                 pool = VOICES.get(gender, VOICES["pria"])
                 char_voice[name] = pool[counters[gender] % len(pool)]; counters[gender] += 1
-    # TTS paralel terbatas
     sem = asyncio.Semaphore(6)
     async def do_tts(i, sc):
         out = WORK / f"aud-{i:04d}.mp3"
+        expr, _ = expr_of(sc["text"])
         async with sem:
-            await tts_one(sc["text"][:600], char_voice[sc.get("speaker", "Narator")], out)
+            await tts_one(sc["text"][:600], char_voice[sc.get("speaker", "Narator")], out, expr)
         return out
     audios = await asyncio.gather(*[do_tts(i, sc) for i, sc in enumerate(scenes)])
     style = job.get("style") or job.get("template") or "animasi-3d"
@@ -210,41 +321,68 @@ async def render_animasi(job):
         style = "animasi-3d"
     cast_desc, _ = cast_description(scenes, style)
     base_seed = int(hashlib.md5((job.get("title", "") + cast_desc).encode()).hexdigest()[:6], 16)
-    # hemat kuota gambar: maks ~28 gambar unik per job, adegan sejenis memakai
-    # ulang gambar lokasi+pembicara yang sama dengan variasi aksi bergilir
-    uniq_cap = 28
+    uniq_cap = 20  # pasangan pose per adegan unik
     cache, segments, subs, tcur = {}, [], [], 0.0
+    ref_img = None
+    overlays = {}
     for i, (sc, aud) in enumerate(zip(scenes, audios)):
         dur = max(1.6, probe_dur(aud) + 0.35)
         loc = sc.get("bg") or sc.get("location") or "Indonesian street warung houses motorcycles"
         speaker = sc.get("speaker", "Narator")
-        variant = i % 6
-        prompt = (f"{STYLES[style]}. Main characters, keep exactly the same character design "
-                  f"in every scene: {cast_desc}. {speaker} is in the foreground "
-                  f"{ACTIONS[variant]}, mouth open speaking. Setting: {loc}, Indonesian daily life, "
-                  f"real world props, houses, street, motorbikes, warung. "
+        expr, expr_prompt = expr_of(sc["text"])
+        prompt = (f"{STYLES[style]}. Main characters, EXACTLY the same character design, same hair, "
+                  f"same face, same outfit colors in every scene, never change hairstyle: {cast_desc}. "
+                  f"{speaker} is in the foreground with {expr_prompt}, mouth open mid-speech, dynamic gesture. "
+                  f"Setting: {loc}, Indonesian daily life, real world props, houses, street, motorbikes, warung. "
                   f"{'vertical' if h > w else 'wide'} composition, characters in the upper two thirds. "
-                  f"Story moment: {sc.get('text','')[:110]}. "
+                  f"Story moment: {clean_subtitle(sc.get('text',''))[:110]}. "
                   f"No text, no subtitles, no watermark, no logo.")
-        if len(cache) >= uniq_cap:
-            # pakai ulang gambar yang sudah ada secara bergilir
+        prompt_b = (prompt + " Same exact characters, same hair, same outfit, same background, but eyes "
+                    "blinking half closed, mouth closed in a smile, head tilted slightly, different hand "
+                    "gesture mid-motion, body leaning forward.")
+        if len(cache) >= uniq_cap * 2:
             keys = list(cache.keys())
-            bg = cache[keys[i % len(keys)]]
+            bg = cache[keys[(i * 2) % len(keys)]]; bg_b = cache[keys[(i * 2 + 1) % len(keys)]]
         else:
-            bg = scene_image(prompt, w, h, cache, base_seed + variant * 7)
+            bg = scene_image(prompt, w, h, cache, base_seed)
+            # konsistensi: gambar yang berubah jauh dari referensi diregenerasi sekali
+            if ref_img is None:
+                ref_img = bg
+            elif hist_distance(ref_img, bg) > 0.62:
+                cache.pop(hashlib.md5(prompt.encode()).hexdigest()[:12], None)
+                bg = scene_image(prompt + " Keep the exact same colors and character design as before.",
+                                 w, h, cache, base_seed + 1)
+            bg_b = scene_image(prompt_b, w, h, cache, base_seed)
+        if expr not in overlays:
+            overlays[expr] = comic_overlay(expr, w, h, WORK / f"fx-{expr}.png")
         seg = WORK / f"seg-{i:04d}.mp4"
-        frames = int(dur * 24)
-        run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", str(bg), "-i", str(aud),
-             "-filter_complex",
-             f"[0:v]scale={w*2}:{h*2},zoompan=z='min(1+0.0006*on,1.12)':d={frames}:s={w}x{h}:fps=24,"
-             f"format=yuv420p[v];[1:a]apad[a]",
-             "-map", "[v]", "-map", "[a]", "-t", f"{dur:.2f}",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", str(seg)])
+        # gerakan: pose A/B bergantian tiap ketukan + bobbing + zoom punch
+        beat = 0.36
+        nbeats = max(2, int(dur / beat))
+        parts, labels = [], []
+        for b in range(nbeats):
+            src = 0 if b % 2 == 0 else 1
+            bd = dur / nbeats
+            zoom = 1.10 + (0.05 if b % 4 == 0 else 0.0)
+            parts.append(
+                f"[{src}:v]trim=0:{bd:.3f},setpts=PTS-STARTPTS,"
+                f"scale={int(w*zoom)}:{int(h*zoom)},"
+                f"crop={w}:{h}:x='(iw-ow)/2+sin((t+{b})*2.2)*{int(w*0.012)}':"
+                f"y='(ih-oh)/2+sin((t+{b})*2.6)*{int(h*0.008)}',fps=24,format=yuv420p[v{b}]")
+            labels.append(f"[v{b}]")
+        fc = ";".join(parts) + ";" + "".join(labels) + f"concat=n={nbeats}:v=1:a=0[base];"
+        fc += (f"[base][2:v]overlay=x='sin(t*3)*{int(w*0.006)}':y='cos(t*2.4)*{int(h*0.004)}'[v];"
+               f"[3:a]loudnorm=I=-16:TP=-1.5:LRA=11,acompressor=threshold=-18dB:ratio=3:attack=5:release=120,apad[a]")
+        run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", str(bg), "-loop", "1", "-i", str(bg_b),
+             "-loop", "1", "-i", str(overlays[expr]), "-i", str(aud),
+             "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-t", f"{dur:.2f}",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k", str(seg)])
         segments.append(seg)
-        label = f"{sc.get('speaker','')}: {sc['text']}" if sc.get("speaker") and sc["speaker"] != "Narator" else sc["text"]
+        label = clean_subtitle(sc["text"])
+        if sc.get("speaker") and sc["speaker"] != "Narator":
+            label = f"{clean_subtitle(sc['speaker'])} {label}"
         subs.append((tcur, tcur + dur, label)); tcur += dur
-        print(f"adegan {i+1}/{len(scenes)} {dur:.1f}s total {tcur/60:.1f} menit", flush=True)
-    # gabung per babak (chunk 40 adegan) lalu gabung akhir
+        print(f"adegan {i+1}/{len(scenes)} {dur:.1f}s ekspresi {expr} total {tcur/60:.1f} menit", flush=True)
     chunks = []
     for ci in range(0, len(segments), 40):
         part = segments[ci:ci+40]
@@ -257,24 +395,34 @@ async def render_animasi(job):
     lst.write_text("\n".join(f"file '{c.resolve()}'" for c in chunks))
     joined = WORK / "joined.mp4"
     run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(joined)])
-    # subtitle ASS + musik latar pelan hasil sintesis
+    # subtitle ASS karaoke per kata, bersih tanpa tanda baca
     ass = WORK / "subs.ass"
     head = ("[Script Info]\nScriptType: v4.00+\nPlayResX: %d\nPlayResY: %d\n\n[V4+ Styles]\n"
-            "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, Outline, Shadow, Alignment, MarginV\n"
-            "Style: Sub,DejaVu Sans,%d,&H00FFFFFF,&H00000000,&H64000000,-1,3,1,2,%d\n\n[Events]\n"
-            "Format: Layer, Start, End, Style, Text\n") % (w, h, max(30, w // 18), int(h * 0.06))
-    lines = [head] + [f"Dialogue: 0,{fmt_ass(a)},{fmt_ass(b)},Sub,{ass_escape(t)}" for a, b, t in subs]
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Outline, Shadow, Alignment, MarginV\n"
+            "Style: Sub,DejaVu Sans,%d,&H0000FFFF,&H00FFFFFF,&H00000000,&H64000000,-1,4,1,2,%d\n\n[Events]\n"
+            "Format: Layer, Start, End, Style, Text\n") % (w, h, max(34, w // 16), int(h * 0.055))
+    lines = [head]
+    for a, b, t in subs:
+        words = t.split()
+        if not words:
+            continue
+        per = max(8, int((b - a) * 100 / len(words)))
+        kara = " ".join("{\\k%d}%s" % (per, ass_escape(word)) for word in words)
+        lines.append(f"Dialogue: 0,{fmt_ass(a)},{fmt_ass(b)},Sub,{kara}")
     ass.write_text("\n".join(lines), encoding="utf-8")
     total = probe_dur(joined)
+    music = make_music_loop(WORK / "musik.wav")
     final = WORK / "hasil.mp4"
     run(["ffmpeg", "-y", "-v", "error", "-i", str(joined),
-         "-f", "lavfi", "-i", f"sine=frequency=220:duration={total:.1f}",
-         "-f", "lavfi", "-i", f"sine=frequency=330:duration={total:.1f}",
+         "-stream_loop", "-1", "-i", str(music),
          "-filter_complex",
-         f"[0:v]ass={ass}[v];[1:a][2:a]amix=inputs=2,volume=0.015[m];[0:a][m]amix=inputs=2:duration=first[a]",
+         f"[0:v]ass={ass}[v];[1:a]volume=0.10,atrim=0:{total:.2f}[m];"
+         f"[m][0:a]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=300[duck];"
+         f"[0:a][duck]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-15:TP=-1.5:LRA=11[a]",
          "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-         "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(final)])
+         "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(final)])
     return final
+
 
 def render_edit(job):
     edit = job["edit"]; url = edit["url"]
